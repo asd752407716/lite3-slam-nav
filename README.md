@@ -28,6 +28,8 @@ MID-360S 激光雷达 → RTAB-Map 3D 建图 → 浏览器可视化 → Nav2 巡
   - [网页一直"连接中"](#网页一直连接中)
   - [点云看不出桌子/物体的形状](#点云看不出桌子物体的形状)
   - [发了 cmd_vel 狗不动](#发了-cmd_vel-狗不动)
+  - [狗重启后的恢复步骤](#狗重启后的恢复步骤)
+  - [导航目标被莫名取消 / 出现两个 action server](#导航目标被莫名取消--出现两个-action-server)
   - [/odom 冻结在某个值不动](#odom-冻结在某个值不动)
   - [导航报 Failed to make progress](#导航报-failed-to-make-progress)
 - [十二、目录说明](#十二目录说明)
@@ -337,7 +339,7 @@ RViz 里的航点不会保存，重启即丢；长期巡航用 `patrol.py`。
 **注意事项**
 
 - `/odom` 只能有一个发布者：用狗腿里程计，不要同时跑 `icp_odometry` / rtabmap localization。
-- 狗每次重启都会回到遥控模式，**必须重启 launch**（重新发 init）才能用 SDK 控制。
+- 狗每次重启都会回到遥控模式，**必须补发 init** 才能用 SDK 控制：重启 launch，或执行「[狗重启后的恢复步骤](#狗重启后的恢复步骤)」里的一条命令。
 - 心跳走 `/simple_cmd` → motion_sender → UDP `192.168.1.120:43893`，10Hz。
 
 ---
@@ -688,7 +690,13 @@ Ctrl + Shift + R
 
 `/cmd_vel` 有数据、motion_sender 日志显示已发送，但狗不走。按顺序查：
 
-1. **狗是否在 SDK 模式**——最常见。狗重启后回到遥控/App 模式，必须发一次 `init`：
+1. **狗是否在 SDK 模式**——最常见。狗重启/掉电后 `/odom` 会被清零（接近 `0,0`），回到遥控/App 模式；`heartbeat.py` 只在启动后 2 秒发一次 `init`，不会自动补发。补一条 init 即可（不用重启导航栈）：
+   ```bash
+   source /opt/ros/humble/setup.bash && source ~/lite3_ws/install/setup.bash
+   ros2 topic pub --once /simple_cmd transfer_interfaces/msg/MotionSimpleCMD \
+     "{cmd_code: 553716739, size: 0, type: 0}"
+   ```
+   `553716739` 即 `0x21010C03`。也可以重启导航 launch，或单独跑 `heartbeat.py`（启动 2 秒后自动发 init）。
    ```bash
    python3 ~/lite3_ws/tools/heartbeat.py     # 启动 2 秒后自动发 0x21010C03
    ```
@@ -701,10 +709,50 @@ Ctrl + Shift + R
    EOF
    ```
 2. **手机 App 是否连着狗**——App 占用控制权时 SDK 指令被忽略，完全退出 App。
-3. **心跳是否在跑**：`pgrep -af heartbeat.py`，没有就启动。
-4. **电量是否过低**：低电量能通信但不走路。
+3. **心跳是否在跑**：`ros2 topic hz /simple_cmd` 应约 10Hz。
+4. **电量是否过低**：低电量能通信但不走路（看 `/chassis/status` 的 `battery_level`）。
 
-验证：发 init 后手动前进 2 秒，看 `/odom` 位置是否变化。
+验证：补 init 后点一次地图目标，看 `/odom` 是否变化、日志是否出现 `Reached the goal!`。
+
+> 狗重启后除了补 init，还要**重新设置初始位姿**（AMCL 的 `map→odom` 已失效），否则网页位置会停在重启前的旧值。见下方「狗重启后的恢复步骤」。
+
+### 狗重启后的恢复步骤
+
+狗重启/掉电后按顺序做（不用重启整个导航栈）：
+
+```bash
+# 1. 补 init，切回 SDK 控制模式
+source /opt/ros/humble/setup.bash && source ~/lite3_ws/install/setup.bash
+ros2 topic pub --once /simple_cmd transfer_interfaces/msg/MotionSimpleCMD \
+  "{cmd_code: 553716739, size: 0, type: 0}"
+
+# 2. 按狗的实际位置重新定位（x y yaw 弧度）
+python3 ~/lite3_ws/tools/set_initial_pose.py <x> <y> <yaw>
+
+# 3. 刷新网页，确认青色箭头回到狗的实际位置
+```
+
+判断狗是否重启过：`/odom` 会归零。
+
+```bash
+ros2 topic echo /odom --once --field pose.pose.position
+```
+
+> 网页显示的位置来自 AMCL 的 `map→base_link`，狗静止时 AMCL 不更新（`update_min_d/update_min_a` 门限），所以重启后会一直显示旧值，必须手动重新定位。
+
+### 导航目标被莫名取消 / 出现两个 action server
+
+`ros2 action info /navigate_to_pose` 如果显示 2 个 action server，通常是导航栈被启动了两次（或旧进程没退干净）。表现为目标刚发就被 `Aborting handle`。
+
+处理：停干净后只启动一次。
+
+```bash
+pkill -9 -f nav2_lite3.launch.py
+sleep 5
+pgrep -af "component_container|nav2_container" || echo "已清理"
+```
+
+然后再正常启动 `nav2_lite3.launch.py`，并补 init、重新定位。
 
 ### /odom 冻结在某个值不动
 
