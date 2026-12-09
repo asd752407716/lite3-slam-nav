@@ -426,15 +426,29 @@ setsid -f bash -c 'python3 -u -B ~/lite3_ws/tools/web_goal_server.py > /tmp/web_
 
 - 右下角显示 2D 栅格地图，青色三角=狗当前位置和朝向；
 - 单击地图任意**白色（空闲）**区域 → 发 `NavigateToPose` 目标，狗自己走过去；
-- 小地图上方提示会显示 `已发送 x, y` / `accepted` / `succeeded` 等状态。
+- 小地图上方提示会显示 `已发送 x, y` / `succeeded` 等状态。
+
+**网页选点循环巡逻**
+
+1. 点「巡逻选点：关」切换为 **开**；
+2. 在小地图上依次点选若干航点（橙色编号圆点，按顺序连线）；
+3. 点「开始巡逻」→ 狗按 1→2→3…顺序循环走，到点停 1.5 秒；
+4. 「停止」随时取消当前目标并结束巡逻；「清空」删除已选航点。
+
+> 单点导航和巡逻互斥：开始巡逻会取消正在执行的单点目标，反之亦然。
 
 **接口**（可单独调试）
 
 ```bash
 curl -s http://127.0.0.1:8080/mapinfo.json      # 地图尺寸/分辨率/原点
 curl -s http://127.0.0.1:8080/pose              # 当前位姿 {x,y,yaw}
+curl -s http://127.0.0.1:8080/patrol            # 巡逻状态
 curl -X POST -H 'Content-Type: application/json' \
-     -d '{"x":0.66,"y":1.46}' http://127.0.0.1:8080/goal   # 发目标
+     -d '{"x":0.66,"y":1.46}' http://127.0.0.1:8080/goal   # 单点目标
+curl -X POST -H 'Content-Type: application/json' \
+     -d '{"points":[{"x":0.9,"y":0.9},{"x":-0.1,"y":1.9}],"loop":true,"dwell":1.5}' \
+     http://127.0.0.1:8080/patrol                     # 开始循环巡逻
+curl -X POST http://127.0.0.1:8080/patrol/stop        # 停止巡逻
 ```
 
 | 接口 | 说明 |
@@ -442,6 +456,9 @@ curl -X POST -H 'Content-Type: application/json' \
 | `GET /mapinfo.json` | 读 `maps/lite3_grid.yaml` + PGM 头，给前端做像素→世界坐标换算 |
 | `GET /pose` | 查 TF `map→base_link`（不是 `/amcl_pose`，狗静止时 AMCL 不发该话题） |
 | `POST /goal` | 解析 `{x,y}`，以 `yaw=0` 发 `navigate_to_pose` |
+| `POST /patrol` | `{points:[{x,y}...], loop, dwell}`，按顺序循环导航 |
+| `POST /patrol/stop` | 取消当前目标并停止巡逻 |
+| `GET /patrol` | `{active,index,total,loop,mode,status}` |
 
 **坐标换算**：`x = origin_x + (col+0.5)*res`，`y = origin_y + (height-1-row+0.5)*res`（PGM 第 0 行是最大 y，要翻转）。
 

@@ -68,7 +68,18 @@ class NavNode(Node):
         self.last_status = 'idle'
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
-        self.create_timer(0.2, self._drain_queue)
+        # 巡逻状态：busy=当前是否有一个目标在执行
+        self.busy = False
+        self.gh = None
+        self.mode = 'idle'            # idle | single | patrol
+        self.patrol_active = False
+        self.patrol_points = []
+        self.patrol_idx = 0
+        self.patrol_loop = True
+        self.patrol_dwell = 1.5
+        self.wait_until = 0.0
+        self.pending_cmd = None
+        self.create_timer(0.2, self._tick)
 
     def get_pose(self):
         """从 TF 取 map→base_link，返回 (x, y, yaw)，失败返回 None。"""
@@ -84,16 +95,93 @@ class NavNode(Node):
         return t.x, t.y, yaw
 
     def submit(self, x, y):
-        self.goal_queue.put((x, y))
-        return True
+        self.goal_queue.put(('single', float(x), float(y)))
 
-    def _drain_queue(self):
+    def start_patrol(self, points, loop=True, dwell=1.5):
+        self.goal_queue.put(('patrol', points, bool(loop), float(dwell)))
+
+    def stop(self):
+        self.goal_queue.put(('stop',))
+
+    def patrol_state(self):
+        return {
+            'active': self.patrol_active,
+            'index': min(self.patrol_idx + 1, len(self.patrol_points)) if self.patrol_active else 0,
+            'total': len(self.patrol_points),
+            'loop': self.patrol_loop,
+            'mode': self.mode,
+            'status': self.last_status,
+        }
+
+    # ---------- 命令处理（ROS 线程内） ----------
+    def _tick(self):
         try:
-            x, y = self.goal_queue.get_nowait()
+            cmd = self.goal_queue.get_nowait()
         except queue.Empty:
+            cmd = None
+        if cmd is not None:
+            self._handle_cmd(cmd)
+        # 巡逻：上一个点已完成，等待停留时间后发下一个
+        if (self.patrol_active and not self.busy
+                and self.get_clock().now().nanoseconds / 1e9 >= self.wait_until):
+            self._send_next_patrol()
+
+    def _handle_cmd(self, cmd):
+        kind = cmd[0]
+        if self.busy and kind != 'stop':
+            # 有目标在执行：先取消，等结果回调后再执行新命令
+            self.pending_cmd = cmd
+            if self.gh is not None:
+                self.gh.cancel_goal_async()
             return
+        if kind == 'stop':
+            self.patrol_active = False
+            self.mode = 'idle'
+            self.pending_cmd = None
+            self.last_status = 'stopped'
+            if self.gh is not None:
+                self.gh.cancel_goal_async()
+            return
+        if kind == 'single':
+            self.patrol_active = False
+            self.mode = 'single'
+            self._send_goal(cmd[1], cmd[2], 0.0)
+            return
+        if kind == 'patrol':
+            _, points, loop, dwell = cmd
+            if not points:
+                self.last_status = 'patrol: no points'
+                return
+            self.patrol_points = [{'x': float(p['x']), 'y': float(p['y'])} for p in points]
+            self.patrol_loop = loop
+            self.patrol_dwell = dwell
+            self.patrol_idx = 0
+            self.patrol_active = True
+            self.mode = 'patrol'
+            self.wait_until = 0.0
+            self._send_next_patrol()
+
+    def _send_next_patrol(self):
+        if not self.patrol_active:
+            return
+        n = len(self.patrol_points)
+        if self.patrol_idx >= n:
+            if not self.patrol_loop:
+                self.patrol_active = False
+                self.mode = 'idle'
+                self.last_status = 'patrol 完成'
+                return
+            self.patrol_idx = 0
+        p = self.patrol_points[self.patrol_idx]
+        nxt = self.patrol_points[(self.patrol_idx + 1) % n]
+        yaw = math.atan2(nxt['y'] - p['y'], nxt['x'] - p['x'])
+        self._send_goal(p['x'], p['y'], yaw)
+
+    def _send_goal(self, x, y, yaw):
         if not self.client.wait_for_server(timeout_sec=1.0):
             self.last_status = 'no action server (Nav2 未启动?)'
+            self.patrol_active = False
+            self.mode = 'idle'
             self.get_logger().warn(self.last_status)
             return
         goal = NavigateToPose.Goal()
@@ -101,31 +189,75 @@ class NavNode(Node):
         goal.pose.header.stamp = self.get_clock().now().to_msg()
         goal.pose.pose.position.x = float(x)
         goal.pose.pose.position.y = float(y)
-        goal.pose.pose.orientation.w = 1.0
+        goal.pose.pose.orientation.z = math.sin(yaw / 2.0)
+        goal.pose.pose.orientation.w = math.cos(yaw / 2.0)
+        self.busy = True
         send = self.client.send_goal_async(goal)
         send.add_done_callback(self._on_accepted)
-        self.last_status = f'sent ({x:.2f}, {y:.2f})'
-        self.get_logger().info(f'goal sent: {x:.2f}, {y:.2f}')
+        if self.mode == 'patrol':
+            self.last_status = f"patrol {self.patrol_idx + 1}/{len(self.patrol_points)} 发送"
+        else:
+            self.last_status = f'sent ({x:.2f}, {y:.2f})'
+        self.get_logger().info(f'goal sent: {x:.2f}, {y:.2f} yaw={yaw:.2f}')
 
     def _on_accepted(self, future):
         try:
             gh = future.result()
         except Exception as exc:  # noqa: BLE001
+            self.busy = False
             self.last_status = f'error: {exc}'
             return
         if not gh.accepted:
+            self.busy = False
             self.last_status = 'rejected'
             self.get_logger().info('goal rejected')
+            if self.pending_cmd is not None:
+                cmd = self.pending_cmd
+                self.pending_cmd = None
+                self._handle_cmd(cmd)
+                return
+            if self.mode == 'patrol':
+                self.patrol_active = False
+                self.mode = 'idle'
             return
-        self.last_status = 'accepted'
-        self.get_logger().info('goal accepted')
+        self.gh = gh
         gh.get_result_async().add_done_callback(self._on_result)
 
     def _on_result(self, future):
         try:
             status = future.result().status
         except Exception as exc:  # noqa: BLE001
+            self.busy = False
             self.last_status = f'error: {exc}'
+            return
+        self.busy = False
+        self.gh = None
+        if self.pending_cmd is not None:
+            cmd = self.pending_cmd
+            self.pending_cmd = None
+            self._handle_cmd(cmd)
+            return
+        if self.mode == 'patrol' and self.patrol_active:
+            if status == 4:
+                self.patrol_idx += 1
+                if self.patrol_idx >= len(self.patrol_points):
+                    if self.patrol_loop:
+                        self.patrol_idx = 0
+                        self.last_status = 'patrol 一轮完成，继续'
+                    else:
+                        self.patrol_active = False
+                        self.mode = 'idle'
+                        self.last_status = 'patrol 完成'
+                        return
+                else:
+                    self.last_status = f'patrol {self.patrol_idx}/{len(self.patrol_points)} 到达'
+                self.wait_until = self.get_clock().now().nanoseconds / 1e9 + self.patrol_dwell
+            else:
+                self.patrol_active = False
+                self.mode = 'idle'
+                self.last_status = f'patrol 中止 code={status}'
+            return
+        if self.mode == 'idle':
             return
         self.last_status = 'succeeded' if status == 4 else f'finished(code={status})'
         self.get_logger().info(f'goal {self.last_status}')
@@ -153,6 +285,8 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith('/mapinfo.json'):
             return self._json(self.info)
+        if self.path.startswith('/patrol'):
+            return self._json(self.node.patrol_state())
         if self.path.startswith('/pose'):
             p = self.node.get_pose()
             if p is None:
@@ -163,6 +297,25 @@ class Handler(SimpleHTTPRequestHandler):
         return super().do_GET()
 
     def do_POST(self):
+        if self.path.startswith('/patrol/stop'):
+            self.node.stop()
+            return self._json({'ok': True})
+        if self.path.startswith('/patrol'):
+            try:
+                n = int(self.headers.get('Content-Length', 0))
+                data = json.loads(self.rfile.read(n) or b'{}')
+                points = data.get('points') or []
+                pts = []
+                for p in points:
+                    pts.append({'x': float(p['x']), 'y': float(p['y'])})
+                if not pts:
+                    raise ValueError('points 为空')
+                loop = bool(data.get('loop', True))
+                dwell = float(data.get('dwell', 1.5))
+            except Exception as exc:  # noqa: BLE001
+                return self._json({'ok': False, 'error': str(exc)}, 400)
+            self.node.start_patrol(pts, loop, dwell)
+            return self._json({'ok': True, 'count': len(pts), 'loop': loop})
         if not self.path.startswith('/goal'):
             return self._json({'ok': False, 'error': 'not found'}, 404)
         try:
