@@ -437,6 +437,8 @@ setsid -f bash -c 'python3 -u -B ~/lite3_ws/tools/web_goal_server.py > /tmp/web_
 3. 点「开始巡逻」→ 狗按 1→2→3…顺序循环走，到点停 1.5 秒；
 4. 「停止」随时取消当前目标并结束巡逻；「清空」删除已选航点。
 
+**紧急停止**：点左上角红色「■ 紧急停止」，会立即取消当前导航目标/巡逻，并以 20Hz 连续发送零速度持续 1.5 秒，狗马上停住。停止后想继续，重新点地图或重新开始巡逻即可。
+
 > 单点导航和巡逻互斥：开始巡逻会取消正在执行的单点目标，反之亦然。
 
 **接口**（可单独调试）
@@ -451,6 +453,7 @@ curl -X POST -H 'Content-Type: application/json' \
      -d '{"points":[{"x":0.9,"y":0.9},{"x":-0.1,"y":1.9}],"loop":true,"dwell":1.5}' \
      http://127.0.0.1:8080/patrol                     # 开始循环巡逻
 curl -X POST http://127.0.0.1:8080/patrol/stop        # 停止巡逻
+curl -X POST http://127.0.0.1:8080/stop               # 紧急停止
 ```
 
 | 接口 | 说明 |
@@ -460,6 +463,7 @@ curl -X POST http://127.0.0.1:8080/patrol/stop        # 停止巡逻
 | `POST /goal` | 解析 `{x,y}`，以 `yaw=0` 发 `navigate_to_pose` |
 | `POST /patrol` | `{points:[{x,y}...], loop, dwell}`，按顺序循环导航 |
 | `POST /patrol/stop` | 取消当前目标并停止巡逻 |
+| `POST /stop` | 紧急停止：取消目标/巡逻 + 20Hz 零速度持续 1.5s |
 | `GET /patrol` | `{active,index,total,loop,mode,status}` |
 
 **坐标换算**：`x = origin_x + (col+0.5)*res`，`y = origin_y + (height-1-row+0.5)*res`（PGM 第 0 行是最大 y，要翻转）。

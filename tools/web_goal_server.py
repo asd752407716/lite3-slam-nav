@@ -29,6 +29,7 @@ from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.time import Time
 from tf2_ros import Buffer, TransformListener
+from geometry_msgs.msg import Twist
 
 ROOT = '/home/sugar'
 PORT = 8080
@@ -79,7 +80,10 @@ class NavNode(Node):
         self.patrol_dwell = 1.5
         self.wait_until = 0.0
         self.pending_cmd = None
+        self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
+        self.estop_until = 0.0
         self.create_timer(0.2, self._tick)
+        self.create_timer(0.05, self._estop_pub)
 
     def get_pose(self):
         """从 TF 取 map→base_link，返回 (x, y, yaw)，失败返回 None。"""
@@ -102,6 +106,15 @@ class NavNode(Node):
 
     def stop(self):
         self.goal_queue.put(('stop',))
+
+    def emergency_stop(self):
+        """紧急停止：取消当前目标 + 连续发布零速度。"""
+        self.goal_queue.put(('estop',))
+
+    def _estop_pub(self):
+        now = self.get_clock().now().nanoseconds / 1e9
+        if now < self.estop_until:
+            self.cmd_pub.publish(Twist())
 
     def patrol_state(self):
         return {
@@ -128,11 +141,22 @@ class NavNode(Node):
 
     def _handle_cmd(self, cmd):
         kind = cmd[0]
-        if self.busy and kind != 'stop':
+        if self.busy and kind not in ('stop', 'estop'):
             # 有目标在执行：先取消，等结果回调后再执行新命令
             self.pending_cmd = cmd
             if self.gh is not None:
                 self.gh.cancel_goal_async()
+            return
+        if kind == 'estop':
+            self.patrol_active = False
+            self.mode = 'idle'
+            self.pending_cmd = None
+            self.last_status = '紧急停止'
+            self.estop_until = self.get_clock().now().nanoseconds / 1e9 + 1.5
+            self.cmd_pub.publish(Twist())
+            if self.gh is not None:
+                self.gh.cancel_goal_async()
+            self.get_logger().warn('EMERGENCY STOP')
             return
         if kind == 'stop':
             self.patrol_active = False
@@ -297,6 +321,9 @@ class Handler(SimpleHTTPRequestHandler):
         return super().do_GET()
 
     def do_POST(self):
+        if self.path.split('?')[0] == '/stop':
+            self.node.emergency_stop()
+            return self._json({'ok': True, 'estop': True})
         if self.path.startswith('/patrol/stop'):
             self.node.stop()
             return self._json({'ok': True})
