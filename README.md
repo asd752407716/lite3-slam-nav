@@ -1,0 +1,727 @@
+# Lite3 建图工作区
+
+MID-360S 激光雷达 → RTAB-Map 3D 建图 → 浏览器可视化 → Nav2 巡逻
+
+---
+
+## 目录
+
+- [一、环境信息](#一环境信息)
+- [二、环境准备（每个新终端都要执行）](#二环境准备每个新终端都要执行)
+- [三、开机必做（两条命令）](#三开机必做两条命令)
+- [四、启动建图](#四启动建图)
+- [五、网页操作](#五网页操作)
+- [六、导出 PCD](#六导出-pcd)
+- [六点五、导出 2D 栅格地图（给 Nav2 用）](#六点五导出-2d-栅格地图给-nav2-用)
+- [六点六、启动 Nav2 导航与巡航](#六点六启动-nav2-导航与巡航)
+- [六点七、导航链路与关键改动](#六点七导航链路与关键改动)
+- [七、清空数据重新采集](#七清空数据重新采集)
+- [八、断点续建（采集一半下次继续）](#八断点续建采集一半下次继续)
+- [九、底盘桥（控制狗移动）](#九底盘桥控制狗移动)
+- [十、常用诊断命令](#十常用诊断命令)
+- [十一、故障排查](#十一故障排查)
+  - [雷达卡在 GetFreeIndex，无数据](#雷达卡在-getfreeindex无数据)
+  - [地图所有点叠成一团（不随移动展开）](#地图所有点叠成一团不随移动展开)
+  - [rtabmap 报 "not part of the same tree"](#rtabmap-报-not-part-of-the-same-tree)
+  - [浏览器打不开 / 无法访问](#浏览器打不开--无法访问)
+  - [网页一直"连接中"](#网页一直连接中)
+  - [点云看不出桌子/物体的形状](#点云看不出桌子物体的形状)
+  - [发了 cmd_vel 狗不动](#发了-cmd_vel-狗不动)
+  - [/odom 冻结在某个值不动](#odom-冻结在某个值不动)
+  - [导航报 Failed to make progress](#导航报-failed-to-make-progress)
+- [十二、目录说明](#十二目录说明)
+- [十三、关键参数（slam_3d.launch.py）](#十三关键参数slam_3dlaunchpy)
+- [十四、当前状态与后续](#十四当前状态与后续)
+
+---
+
+## 一、环境信息
+
+| 项 | 值 |
+|---|---|
+| 主机 | Jetson, Ubuntu 22.04, ROS 2 Humble |
+| 雷达 | Livox MID-360S（`dev_type=35`），192.168.1.124 |
+| 本机网口 | `enP8p1s0` / 192.168.1.55 |
+| WiFi | `wlP1p1s0` / 10.15.75.77 |
+| 底盘 | Lite3 运动主机 192.168.1.120:43893 |
+| 工作区 | `~/lite3_ws` |
+
+---
+
+## 二、环境准备（每个新终端都要执行）
+
+```bash
+cd ~/lite3_ws
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+```
+
+> 如果遇到 `GLIBCXX_3.4.29` 报错，先执行 `unset LD_LIBRARY_PATH`
+
+---
+
+## 三、开机必做（两条命令）
+
+### 1. 修复雷达广播路由
+
+雷达发现依赖 `255.255.255.255` 走有线网口，重启后会丢失：
+
+```bash
+sudo ip route replace 255.255.255.255/32 dev enP8p1s0
+```
+
+验证：
+
+```bash
+ip route get 255.255.255.255
+# 应显示 dev enP8p1s0 src 192.168.1.55
+```
+
+> 不修这个，雷达驱动会卡在 `GetFreeIndex` 不出数据。
+
+### 2. 加 `.102` 地址（导航阶段需要）
+
+狗的 `network.toml` 把里程计/状态发往 `192.168.1.102`，本机没有这个地址就拿不到真实 `/odom`：
+
+```bash
+sudo ip addr add 192.168.1.102/24 dev enP8p1s0
+```
+
+验证：
+
+```bash
+ip -4 addr show enP8p1s0 | grep 192.168.1.102
+```
+
+> 不加的表现：`/odom` 冻结在一个值、`/chassis/status` 没有数据、导航报 `Failed to make progress`。
+
+---
+
+## 四、启动建图
+
+**终端 1 —— SLAM（雷达 + TF + 里程计 + 建图）**
+
+```bash
+cd ~/lite3_ws
+source /opt/ros/humble/setup.bash && source install/setup.bash
+ros2 launch ~/lite3_ws/launch/slam_3d.launch.py
+```
+
+**终端 2 —— 实时数据导出**
+
+```bash
+cd ~/lite3_ws
+source /opt/ros/humble/setup.bash && source install/setup.bash
+python3 ~/lite3_ws/tools/live_map.py
+```
+
+**终端 3 —— 网页服务（必须启动，否则浏览器打不开）**
+
+```bash
+cd /home/sugar
+python3 -m http.server 8080 --bind 0.0.0.0
+```
+
+> 想让它后台常驻（关掉终端也不停）：
+> ```bash
+> cd /home/sugar && nohup python3 -m http.server 8080 --bind 0.0.0.0 > /tmp/http_server.log 2>&1 &
+> ```
+
+**浏览器打开**
+
+```
+http://10.15.75.77:8080/lite3_map_live.html
+```
+
+> **⚠️ 电脑必须连同一个 WiFi（10.165.158.x 网段）**。如果用手机热点，手机和电脑都要连这个热点。
+
+---
+
+## 五、网页操作
+
+| 操作 | 功能 |
+|---|---|
+| 左键拖动 | 平移 |
+| 右键拖动 | 环绕旋转（球坐标，不会翻转） |
+| 滚轮 | 缩放 |
+| M 键 / 按钮 | 点云 ↔ 表面 显示切换 |
+| V 键 / 视角按钮 | 第三人称 ↔ 第一人称漫游 切换 |
+| 第一人称：WASD | 前后移动 / 左右平移 |
+| 第一人称：Q / E | 下降 / 上升 |
+| 第一人称：拖动鼠标 | 环顾四周 |
+| 第一人称：Shift | 加速移动 |
+
+颜色：蓝 = 低，红 = 高（Z 轴方向）
+右下角罗盘：X 红 / Y 绿 / Z 蓝（Z 向上）
+
+---
+
+## 六、导出 PCD
+
+```bash
+cd /home/sugar
+source /opt/ros/humble/setup.bash && source ~/lite3_ws/install/setup.bash
+python3 ~/lite3_ws/tools/save_cloud.py
+```
+
+输出：`~/lite3_map.pcd`
+
+下载地址：
+
+```
+http://10.15.75.77:8080/lite3_map.pcd
+```
+
+用 CloudCompare 打开效果最好。
+
+---
+
+## 六点五、导出 2D 栅格地图（给 Nav2 用）
+
+Nav2 只认 2D 占据栅格，需要把 3D 数据库转成 PGM/YAML。不用写转换脚本，靠 **rtabmap 出栅格 + map_saver 保存**。
+
+**流程**
+
+```
+雷达 /livox/lidar → icp_odometry → rtabmap(加载数据库, Grid/3D=false)
+                                        → /map (OccupancyGrid)
+                                        → map_saver_cli → room.pgm + room.yaml
+```
+
+**第 1 步：启动（加载数据库 + 输出 2D 栅格）**
+
+```bash
+cd ~/lite3_ws
+source /opt/ros/humble/setup.bash && source install/setup.bash
+ros2 launch ~/lite3_ws/launch/localization_gridmap.launch.py
+```
+
+需要**雷达通电**——rtabmap 要有实时点云输入才会持续发布 `/map`。等待日志出现 `WM=829`（节点加载完成），约 40 秒。
+
+**第 2 步：保存（另开终端）**
+
+```bash
+cd ~/lite3_ws
+source /opt/ros/humble/setup.bash && source install/setup.bash
+mkdir -p ~/lite3_ws/maps
+ros2 run nav2_map_server map_saver_cli -f ~/lite3_ws/maps/room
+```
+
+成功输出 `Map saved successfully`，得到：
+
+- `~/lite3_ws/maps/room.pgm` —— 白=可走，黑=障碍，灰=未知
+- `~/lite3_ws/maps/room.yaml` —— 分辨率、原点
+
+**查看**
+
+```
+http://10.15.75.77:8080/room.pgm
+```
+
+（先把 pgm 复制到 `/home/sugar/`：`cp ~/lite3_ws/maps/room.pgm ~/`）
+
+**关键参数**（在 [localization_gridmap.launch.py](file:///home/sugar/lite3_ws/launch/localization_gridmap.launch.py)）
+
+| 参数 | 值 | 说明 |
+|---|---|---|
+| `Grid/3D` | `'false'` | false = 2D 栅格，true = 3D 点云栅格 |
+| `Grid/CellSize` | `'0.05'` | 每格 5cm |
+| `Grid/RangeMax` | `'5.0'` | 5 米内激光才算障碍 |
+| `Grid/DepthMin~Max` | `'0.3'~'4.5'` | 高度切片：切掉地面和天花板 |
+| `Mem/IncrementalMemory` | `'false'` | 只加载不新建 |
+| `map_always_update` | `True` | **必须**，否则加载后 local map=0 不输出 |
+
+**踩过的坑**
+
+- `-p Grid/3D:=false` 会报错：ROS 2 命令行不支持参数名带 `/`，必须用 launch 或 YAML
+- YAML 里 `subscribe_*` 是 bool，`Grid/*` 是 string，混用会报类型错误
+- 不加 `map_always_update` 时，加载数据库后不发布地图
+- rtabmap 的 2D 栅格发布在 `/map`（不是 `/grid_map`），`map_saver_cli` 默认就订阅 `/map`
+- **验证**：`ros2 topic type /map` 应为 `nav_msgs/msg/OccupancyGrid`
+
+**为什么不用 pcd2pgm**
+
+`pcd2pgm` 是"PCD → PGM"独立工具，也能做。但已有 rtabmap 数据库里带位姿和闭环信息，直接用 rtabmap 更省事；pcd2pgm 适合只有 PCD 文件、没有数据库的情况。
+
+---
+
+## 六点六、启动 Nav2 导航与巡航
+
+**前提**
+
+1. `~/lite3_ws/maps/lite3_grid.yaml/pgm` 已生成；
+2. 建图进程（rtabmap / icp_odometry）全部停止，避免和导航抢 `/odom`、`map→odom`；
+3. **狗已加 `192.168.1.102` 别名**（见下方"状态回传"），否则拿不到真实 `/odom`。
+
+**第 1 步：启动**
+
+```bash
+cd ~/lite3_ws
+source /opt/ros/humble/setup.bash && source install/setup.bash
+ros2 launch ~/lite3_ws/launch/nav2_lite3.launch.py
+# 不想开 RViz（Jetson 上很吃 CPU）：加 use_rviz:=false
+```
+
+会自动启动：Livox、robot_state_publisher（Lite3.urdf）、`/scan_raw` → 斑点滤波 → `/scan`、Nav2（map_server + AMCL + planner + controller）、底盘桥、心跳。
+
+> **关键**：心跳脚本启动 2 秒后会自动发一次 `init`（`0x21010C03`），把狗从遥控/App 模式切到 SDK 控制模式。没有这一步，狗收到速度指令也不会动。
+
+**第 2 步：定位**（另开终端）
+
+```bash
+cd ~/lite3_ws
+source /opt/ros/humble/setup.bash && source install/setup.bash
+python3 ~/lite3_ws/tools/global_localize.py
+```
+
+用 `/scan` 和地图做全局匹配，自动发 `/initialpose`，输出类似：
+
+```
+使用激光点: 87
+匹配结果: x=-0.16 y=1.22 yaw=99.0deg 得分=75.8/87
+已发布 /initialpose
+```
+
+也可以手动指定：`python3 ~/lite3_ws/tools/set_initial_pose.py x y yaw(弧度)`。
+
+> 注意：`nav2_lite3.yaml` 里 `set_initial_pose: True` 且填了固定初始位姿，启动时 AMCL 会先用它；狗被挪动过就用 `global_localize.py` 覆盖。
+
+**第 3 步：巡航**
+
+航点写在 [patrol_waypoints.yaml](file:///home/sugar/lite3_ws/config/patrol_waypoints.yaml)：
+
+```yaml
+waypoints:
+  - name: "客厅"
+    x: 1.2
+    y: 0.5
+    yaw: 0.0
+    dwell: 3.0        # 到点停留秒数
+  - name: "门口"
+    x: 3.0
+    y: -1.2
+    yaw: 1.57
+    dwell: 0.0
+```
+
+```bash
+python3 ~/lite3_ws/tools/patrol.py            # 跑一遍
+python3 ~/lite3_ws/tools/patrol.py --loop     # 循环巡逻
+python3 ~/lite3_ws/tools/patrol.py -f xxx.yaml  # 指定航点文件
+```
+
+**RViz 方式（可选）**
+
+1. 工具栏 **2D Pose Estimate** 标位置；
+2. 左下 **Navigation 2** 面板 → **Waypoint / Nav Through Poses Mode**；
+3. **Nav2 Goal** 依次点选 → **Start Waypoint Following**。
+
+RViz 里的航点不会保存，重启即丢；长期巡航用 `patrol.py`。
+
+**注意事项**
+
+- `/odom` 只能有一个发布者：用狗腿里程计，不要同时跑 `icp_odometry` / rtabmap localization。
+- 狗每次重启都会回到遥控模式，**必须重启 launch**（重新发 init）才能用 SDK 控制。
+- 心跳走 `/simple_cmd` → motion_sender → UDP `192.168.1.120:43893`，10Hz。
+
+---
+
+## 六点七、导航链路与关键改动
+
+```
+/livox/lidar (点云)
+   └─ pointcloud_to_laserscan (高度切片 0.20~1.00m) ─→ /scan_raw
+        └─ scan_filter.py (斑点滤波) ─→ /scan ─→ AMCL / costmap
+Lite3.urdf ─ robot_state_publisher ─→ base_link→TORSO→livox_frame 等静态 TF
+狗腿里程计 ─ motion_receiver ─→ /odom + odom→base_link
+AMCL ─→ map→odom；Nav2 规划/控制 ─→ /cmd_vel → motion_sender → 狗
+heartbeat.py ─→ init(0x21010C03) 一次 + 心跳(0x21040001) 10Hz
+```
+
+**1. Nav2 参数换成 Lite3 专用**（[config/nav2_lite3.yaml](file:///home/sugar/lite3_ws/config/nav2_lite3.yaml)）
+
+| 参数 | 值 | 说明 |
+|---|---|---|
+| `footprint` | `[[0.34,0.23],[0.34,-0.23],[-0.34,-0.23],[-0.34,0.23]]` | 真实车体 68×46cm，替代圆形 0.35 |
+| `footprint_padding` | 0.05 | 安全裕度 |
+| `controller_frequency` | 5.0 | Jetson 上 20Hz 跑不动 |
+| `max_vel_x` / `max_vel_theta` | 0.3 / 0.6 | 速度上限 |
+| `vtheta_samples` / `sim_time` | 72 / 3.0 | DWB 采样与预测时域 |
+| `required_movement_radius` / `movement_time_allowance` | 0.1 / 30s | 不再 10 秒没挪动就中止 |
+| `progress_checker` | 0.1m / 30s | 更宽容 |
+| `update_min_d/a` | 0.05 | 降低 AMCL CPU |
+| `laser_max_range` | -1.0 | 用雷达真实量程 |
+| local costmap | `obstacle_layer` + `inf_is_valid: true`，3.5m/5m | 更轻，且能正确清除假障碍 |
+| global costmap | `inflation_radius: 2.0` | 规划远离墙 |
+| planner 频率 | 5.0 | 配合 CPU |
+
+**2. 激光斑点滤波**（[tools/scan_filter.py](file:///home/sugar/lite3_ws/tools/scan_filter.py)）
+
+`pointcloud_to_laserscan` 输出改到 `/scan_raw`，滤波后再发 `/scan`。算法来自 Robonix：某角度距离和左右各 2 个邻域差 > 0.2m 就置 `inf`，配合 costmap 的 `inf_is_valid: true` 自动清除——去掉扫到狗腿/机身造成的假墙。
+
+**3. URDF 机器人模型**
+
+复制官方 [urdf/Lite3.urdf](file:///home/sugar/lite3_ws/urdf/Lite3.urdf)，用 `robot_state_publisher` 替代原来的静态 TF。URDF 里 livox 外参正好是 `0.045 0 0.10`，与实测一致。
+
+**4. 巡航工具**
+
+| 文件 | 作用 |
+|---|---|
+| [tools/patrol.py](file:///home/sugar/lite3_ws/tools/patrol.py) | 顺序导航航点，支持 `--loop`、到点停留 |
+| [config/patrol_waypoints.yaml](file:///home/sugar/lite3_ws/config/patrol_waypoints.yaml) | 航点配置 |
+| [tools/global_localize.py](file:///home/sugar/lite3_ws/tools/global_localize.py) | 激光↔地图匹配，自动发 `/initialpose` |
+| [tools/set_initial_pose.py](file:///home/sugar/lite3_ws/tools/set_initial_pose.py) | 手动设初始位姿 |
+| [tools/heartbeat.py](file:///home/sugar/lite3_ws/tools/heartbeat.py) | init + 心跳 |
+
+**5. 已实测通过**
+
+- Nav2 全套 `Managed nodes are active`
+- TF：`map→odom`（AMCL）、`odom→base_link`（狗腿）、`base_link→TORSO→livox_frame`（URDF）
+- 控制器直接 `/follow_path` 输出 237 条 `/cmd_vel`（vx=0.26）
+- `patrol.py` 导航后狗实际前进 0.34m 并停住（odom 验证）
+
+---
+
+## 七、清空数据重新采集
+
+**顺序不能错：先停进程，再删文件。**
+
+```bash
+# 1. 停进程
+pkill -9 -f slam_3d.launch.py
+pkill -9 -f livox_ros_driver2_node
+pkill -9 -f rtabmap
+pkill -9 -f live_map.py
+sleep 2
+
+# 2. 删文件
+rm -f ~/.ros/rtabmap_3d.db* ~/live_map.json ~/lite3_map.pcd
+
+# 3. 确认
+ps -eo pid,cmd | grep -E "livox|rtabmap" | grep -v grep
+ls ~/.ros/rtabmap_3d.db ~/live_map.json 2>&1
+```
+
+> 漏删 `live_map.json`，网页会继续显示旧数据。
+
+---
+
+## 八、断点续建（采集一半下次继续）
+
+**核心：不要删数据库。**
+
+```bash
+# 本次结束：只停进程
+pkill -f slam_3d.launch.py
+pkill -f live_map.py
+
+# 下次开始：同样的启动命令即可
+```
+
+**续建成功的条件：**
+
+1. 机器人放回**上次停下的位置**
+2. 朝向和上次一致
+3. 静止 10 秒，等它重定位
+4. 日志出现 `Loaded N nodes`
+
+**建议每次告一段落就备份：**
+
+```bash
+cp ~/.ros/rtabmap_3d.db ~/rtabmap_backup_$(date +%H%M).db
+```
+
+---
+
+## 九、底盘桥（控制狗移动）
+
+**终端 1 —— 底盘桥**
+
+```bash
+cd ~/lite3_ws
+source /opt/ros/humble/setup.bash && source install/setup.bash
+ros2 launch transfer transfer_launch.py
+```
+
+**终端 2 —— 键盘遥控**
+
+```bash
+cd ~/lite3_ws
+source /opt/ros/humble/setup.bash && source install/setup.bash
+ros2 run teleop_twist_keyboard teleop_twist_keyboard --ros-args -p speed:=0.25 -p turn:=0.4
+```
+
+**终端 3 —— 心跳 + init（必须）**
+
+```bash
+python3 ~/lite3_ws/tools/heartbeat.py
+```
+
+> 没有心跳，狗忽略速度；没有 `init`（`0x21010C03`），狗处于遥控/App 模式，同样不动。
+> `heartbeat.py` 启动 2 秒后会自动发一次 init，之后 10Hz 心跳。
+
+按键：`i` 前进 / `,` 后退 / `j` 左转 / `l` 右转 / `k` 停止
+
+**底盘桥提供的话题**
+
+| 话题 | 内容 |
+|---|---|
+| `/cmd_vel` | 订阅（Twist） |
+| `/simple_cmd` | 订阅（心跳/init 等简单指令） |
+| `/odom` | 腿部里程计 |
+| `/imu/data` | IMU |
+| `/joint_states` | 关节状态 |
+| `/chassis/status` | 电量、姿态、步态（需要 `.102` 别名） |
+
+> 注意：狗的 `/odom` 和 icp_odometry 的 `/odom` 同名，同时发布会冲突导致地图叠团。用狗时需二选一。
+
+**状态回传（`.102` 别名）**
+
+狗的 `network.toml` 把状态发往 `192.168.1.102`。本机没这个地址时，`/chassis/status` 缺失、`/odom` 冻结，导航会因"没有前进"而中止。每次开机执行：
+
+```bash
+sudo ip addr add 192.168.1.102/24 dev enP8p1s0
+```
+
+---
+
+## 十、常用诊断命令
+
+```bash
+# 点云频率（应 ~10Hz）
+ros2 topic hz /livox/lidar
+
+# 里程计频率
+ros2 topic hz /odom
+
+# 谁是 /odom 发布者（应为 1 个）
+ros2 topic info /odom -v | grep -E "Publisher count|Node name"
+
+# 节点列表（启动前检查是否有残留）
+ros2 node list | grep -E "livox|rtabmap|icp"
+
+# 地图点云（RTAB-Map 发在根命名空间）
+ros2 topic echo /cloud_map --qos-durability transient_local --once --field width
+
+# 数据库大小（在变大说明在写）
+ls -lh ~/.ros/rtabmap_3d.db
+
+# 磁盘空间
+df -h /home/sugar
+```
+
+---
+
+## 十一、故障排查
+
+### 雷达卡在 GetFreeIndex，无数据
+
+```bash
+# 1. 检查路由
+ip route get 255.255.255.255
+# 必须是 dev enP8p1s0
+
+# 2. 修复
+sudo ip route replace 255.255.255.255/32 dev enP8p1s0
+
+# 3. 确认 56000 端口只有一个驱动
+ss -uan | grep 56000
+```
+
+### 地图所有点叠成一团（不随移动展开）
+
+**原因**：两个节点同时发 `/odom` 和 TF。
+
+```bash
+ros2 topic info /odom -v | grep "Publisher count"
+# 必须是 1
+
+# 如果是 2，停掉其中一个
+pkill -f icp_odometry        # 用狗时
+# 或启动 transfer 时加 TRANSFER_PUBLISH_ODOM_TF=false
+```
+
+### rtabmap 报 "not part of the same tree"
+
+缺少 `odom → base_link` TF。检查：
+
+```bash
+ros2 topic echo /tf --once | grep -E "frame_id|child_frame_id"
+```
+
+必须有 `odom → base_link`。没有的话，要么 transfer 没收到狗的数据，要么 icp_odometry 没启动。
+
+### 浏览器打不开 / 无法访问
+
+**最常见原因：8080 服务没启动**（Jetson 重启后进程会消失）。
+
+```bash
+# 1. 检查是否在监听
+ss -tlnp | grep 8080
+
+# 2. 如果没有任何输出，说明服务没跑，启动它
+cd /home/sugar
+nohup python3 -m http.server 8080 --bind 0.0.0.0 > /tmp/http_server.log 2>&1 &
+
+# 3. 验证本机可达
+curl -I http://localhost:8080/lite3_map_live.html
+# 应返回 HTTP/1.0 200 OK
+```
+
+**其他排查：**
+
+| 现象 | 原因 |
+|---|---|
+| 本机能开、电脑不能开 | 电脑不在同一 WiFi；或防火墙拦截 |
+| 返回 404 | 文件不在 `~/` 目录；或 URL 路径拼错 |
+| 返回 200 但页面空白 | `live_map.json` 没生成，需要跑 `live_map.py` |
+| 页面转圈"等待数据" | SLAM 没跑，`/cloud_map` 没有数据 |
+
+### 网页一直"连接中"
+
+页面已改为零依赖（不需要 CDN），如果仍卡住：
+
+```bash
+# 检查 HTTP 服务
+curl -I http://localhost:8080/lite3_map_live.html
+
+# 检查 json 是否在生成
+ls -lh ~/live_map.json
+
+# 浏览器强制刷新
+Ctrl + Shift + R
+```
+
+### 点云看不出桌子/物体的形状
+
+雷达垂直 FOV 是 **-7° ~ +52°**，下视能力很弱：
+
+- 雷达高度 0.45m 时，只能扫到 3 米外的地面
+- 站在桌子**下方**扫不到桌面顶部
+- 解决：**移出 3~5 米**、围绕物体走一圈、或抬高雷达
+
+### 发了 cmd_vel 狗不动
+
+`/cmd_vel` 有数据、motion_sender 日志显示已发送，但狗不走。按顺序查：
+
+1. **狗是否在 SDK 模式**——最常见。狗重启后回到遥控/App 模式，必须发一次 `init`：
+   ```bash
+   python3 ~/lite3_ws/tools/heartbeat.py     # 启动 2 秒后自动发 0x21010C03
+   ```
+   或手动发一条：
+   ```bash
+   python3 - <<'EOF'
+   import socket, struct
+   socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(
+       struct.pack('<III', 0x21010C03, 0, 0), ('192.168.1.120', 43893))
+   EOF
+   ```
+2. **手机 App 是否连着狗**——App 占用控制权时 SDK 指令被忽略，完全退出 App。
+3. **心跳是否在跑**：`pgrep -af heartbeat.py`，没有就启动。
+4. **电量是否过低**：低电量能通信但不走路。
+
+验证：发 init 后手动前进 2 秒，看 `/odom` 位置是否变化。
+
+### /odom 冻结在某个值不动
+
+狗的 `network.toml` 把状态发往 `192.168.1.102`，本机没这个地址就收不到：
+
+```bash
+ip -4 addr show enP8p1s0 | grep 192.168.1.102
+# 没有就加：
+sudo ip addr add 192.168.1.102/24 dev enP8p1s0
+```
+
+加了之后 `/odom` 应立即恢复更新，`/chassis/status` 也会出现。
+
+### 导航报 Failed to make progress
+
+控制器在 30 秒内没检测到位移就中止。常见原因：
+
+- `/odom` 冻结（见上一条），行为树认为狗没动；
+- 狗没走（init 未发、App 占用、电量低）；
+- 目标点被障碍物膨胀层覆盖（`inflation_radius: 2.0` 较大，贴墙目标会被拒绝）。
+
+先用 `python3 ~/lite3_ws/tools/patrol.py --file /tmp/wp_test3.yaml` 发一个 0.5m 的近目标验证。
+
+---
+
+## 十二、目录说明
+
+```
+~/lite3_ws/
+├── launch/
+│   ├── slam_3d.launch.py            # 建图 launch
+│   ├── localization_gridmap.launch.py  # 数据库导出 2D 栅格
+│   └── nav2_lite3.launch.py         # 导航 + 巡航 launch
+├── config/
+│   ├── nav2_lite3.yaml              # Lite3 专用 Nav2 参数
+│   ├── gridmap_export.yaml          # 栅格导出参数
+│   └── patrol_waypoints.yaml        # 巡航航点
+├── tools/
+│   ├── live_map.py                  # /cloud_map → live_map.json
+│   ├── save_cloud.py                # /cloud_map → lite3_map.pcd
+│   ├── db_to_grid.py                # 数据库 → 2D 栅格（垂直贯穿度）
+│   ├── export_db_pcd.py             # 数据库 → PCD
+│   ├── scan_filter.py               # /scan_raw → /scan 斑点滤波
+│   ├── heartbeat.py                 # init + 心跳
+│   ├── patrol.py                    # 航点巡航
+│   ├── global_localize.py           # 激光↔地图匹配定位
+│   ├── set_initial_pose.py          # 手动设初始位姿
+│   └── reset_map.sh                 # 清空数据脚本
+├── urdf/Lite3.urdf                  # 机器人模型（TF）
+├── maps/                            # PGM / YAML / 预览图
+├── src/
+│   ├── Livox-SDK2/                  # 已改单 socket 收广播
+│   ├── livox_ros_driver2/           # 雷达驱动
+│   ├── transfer/                    # Lite3 底盘桥（官方）
+│   ├── transfer_interfaces/         # 底盘消息定义
+│   └── FAST_LIO/                    # 备用：IMU 紧耦合里程计
+├── ~/lite3_map_live.html            # 网页查看器
+└── ~/.ros/rtabmap_3d.db             # SLAM 数据库（地图本体）
+```
+
+---
+
+## 十三、关键参数（`slam_3d.launch.py`）
+
+| 参数 | 值 | 作用 |
+|---|---|---|
+| `Grid/CellSize` | 0.1 | 栅格分辨率 10cm |
+| `RGBD/LinearUpdate` | 0.3 | 位移 30cm 才建新节点 |
+| `RGBD/AngularUpdate` | 0.3 | 转向 30° 才建新节点 |
+| `Mem/IncrementalMemory` | true | 增量建图（边走边建） |
+| `Odom/ResetCountdown` | 1 | ICP 失败立即重置 |
+| `tf_tolerance` | 0.5 | 放宽 TF 等待，减少警告 |
+
+---
+
+## 十四、当前状态与后续
+
+**已完成并实测**
+
+| 能力 | 状态 |
+|---|---|
+| 雷达驱动（MID-360s） | ✅ |
+| 建图（RTAB-Map 3D） | ✅ |
+| 网页实时可视化 / PCD 导出 | ✅ |
+| 2D 栅格导出（自写 `db_to_grid.py`） | ✅ |
+| Nav2 定位（AMCL + 2D 栅格） | ✅ 静止位姿稳定 |
+| Nav2 规划 | ✅ `/compute_path_to_pose` SUCCEEDED |
+| 控制器输出 `/cmd_vel` | ✅ 20Hz，vx=0.26 |
+| 狗实际行走（init + 心跳） | ✅ 实测前进 0.34m 到点停住 |
+| 航点巡航脚本 | ✅ `patrol.py` |
+
+**后续可做**
+
+1. 航点填成房间真实点位，跑通完整一圈（含 `--loop`）。
+2. 到点动作：接 Orbbec 相机拍照（可参考 Robonix `primitive-orbbec-camera` 的启动参数）。
+3. `.102` 别名做成开机自启，避免每次手动加。
+4. 地图仍偏大（18.9×27.9m，实际约 9×10m），建议重新单次采集一小圈后重出栅格。
+5. 可选：接 Robonix 的 frontier 探索（`skill-explore`），让狗自动走完整个屋子再出图。
+
+参考仓库：
+
+- `DeepRoboticsLab/deep-robotics-msg` —— 消息定义
+- `DeepRoboticsLab/deep_robotics_model` —— URDF
+- `TransformBrino/goai2026-s10-patrol` —— 巡逻架构参考

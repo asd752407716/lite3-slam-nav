@@ -1,0 +1,10 @@
+icp_odometry:
+  ros__parameters:
+    subscribe_scan: true
+    subscribe_scan_cloud: false
+    frame_id: base_link
+    odom_frame_id: odom
+    publish_tf: true
+    approx_sync: true
+    "Odom/ResetCountdown": '1'
+    "Icp/MaxCorrespondenceDistance": '0.15'

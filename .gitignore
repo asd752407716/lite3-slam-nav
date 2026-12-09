@@ -1,0 +1,22 @@
+# ROS 2 编译产物
+build/
+install/
+log/
+
+# 第三方源码（体积大，需单独拉取，见 README）
+src/
+
+# Python
+__pycache__/
+*.pyc
+
+# 数据/数据库
+*.db
+*.db-*
+*.pcd
+*.bt
+
+# 编辑器
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,12 @@
+# 只放 RTAB-Map 内部参数（名字含 /，必须走 YAML 且为字符串）
+rtabmap:
+  ros__parameters:
+    Mem/IncrementalMemory: "false"
+    Grid/3D: "false"
+    Grid/CellSize: "0.05"
+    Grid/RangeMax: "5.0"
+    Grid/FromScan: "true"
+    Grid/DepthMin: "0.3"
+    Grid/DepthMax: "4.5"
+    RGBD/LinearUpdate: "0.0"
+    RGBD/AngularUpdate: "0.0"
