@@ -295,26 +295,35 @@ python3 ~/lite3_ws/tools/global_localize.py
 
 **第 3 步：巡航**
 
-航点写在 [patrol_waypoints.yaml](file:///home/sugar/lite3_ws/config/patrol_waypoints.yaml)：
+航点写在 [patrol_waypoints.yaml](file:///home/sugar/lite3_ws/config/patrol_waypoints.yaml)，当前是一组已实测的四点闭环（围绕定位后的实际位置）：
 
 ```yaml
 waypoints:
-  - name: "客厅"
-    x: 1.2
-    y: 0.5
-    yaw: 0.0
-    dwell: 3.0        # 到点停留秒数
-  - name: "门口"
-    x: 3.0
-    y: -1.2
-    yaw: 1.57
-    dwell: 0.0
+  - name: "P1"
+    x: -0.20
+    y: 5.26
+    yaw: 3.1416      # 朝向下一航点
+    wait: 2.0        # 到点停留秒数
+  - name: "P2"
+    x: -1.20
+    y: 5.26
+    yaw: 1.5708
+    wait: 2.0
 ```
 
 ```bash
 python3 ~/lite3_ws/tools/patrol.py            # 跑一遍
-python3 ~/lite3_ws/tools/patrol.py --loop     # 循环巡逻
+python3 ~/lite3_ws/tools/patrol.py --loop     # 循环巡逻（来回转圈）
 python3 ~/lite3_ws/tools/patrol.py -f xxx.yaml  # 指定航点文件
+```
+
+> 航点必须围绕**当前实际位置**设置：先跑 `global_localize.py` 确认 `map` 位姿，否则规划出来的路径会指向错误方向。
+
+后台循环巡逻（脱离终端）：
+
+```bash
+setsid -f bash -c 'python3 -u -B ~/lite3_ws/tools/patrol.py --loop > /tmp/patrol_loop.log 2>&1 < /dev/null'
+pkill -f "tools/patrol.py"   # 停止
 ```
 
 **RViz 方式（可选）**
@@ -386,6 +395,7 @@ heartbeat.py ─→ init(0x21010C03) 一次 + 心跳(0x21040001) 10Hz
 - TF：`map→odom`（AMCL）、`odom→base_link`（狗腿）、`base_link→TORSO→livox_frame`（URDF）
 - 控制器直接 `/follow_path` 输出 237 条 `/cmd_vel`（vx=0.26）
 - `patrol.py` 导航后狗实际前进 0.34m 并停住（odom 验证）
+- 四点闭环巡逻跑完一轮：4 个航点依次 `到达`，总位移约 4m，`--loop` 可循环
 - 网页点击地图发目标，`navigate_to_pose` 返回 SUCCEEDED，狗实际移动约 1m 到点
 
 ---
