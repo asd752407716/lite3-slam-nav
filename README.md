@@ -15,6 +15,7 @@ MID-360S 激光雷达 → RTAB-Map 3D 建图 → 浏览器可视化 → Nav2 巡
 - [六点五、导出 2D 栅格地图（给 Nav2 用）](#六点五导出-2d-栅格地图给-nav2-用)
 - [六点六、启动 Nav2 导航与巡航](#六点六启动-nav2-导航与巡航)
 - [六点七、导航链路与关键改动](#六点七导航链路与关键改动)
+- [六点八、网页点击导航](#六点八网页点击导航)
 - [七、清空数据重新采集](#七清空数据重新采集)
 - [八、断点续建（采集一半下次继续）](#八断点续建采集一半下次继续)
 - [九、底盘桥（控制狗移动）](#九底盘桥控制狗移动)
@@ -119,10 +120,14 @@ python3 ~/lite3_ws/tools/live_map.py
 
 **终端 3 —— 网页服务（必须启动，否则浏览器打不开）**
 
+建图阶段只要看网页，用普通静态服务即可：
+
 ```bash
 cd /home/sugar
 python3 -m http.server 8080 --bind 0.0.0.0
 ```
+
+> 想在网页地图上**点击导航**，必须改用 `web_goal_server.py`（见 [六点八](#六点八网页点击导航)），它带 `/mapinfo.json`、`/pose`、`/goal` 接口。
 
 > 想让它后台常驻（关掉终端也不停）：
 > ```bash
@@ -381,6 +386,56 @@ heartbeat.py ─→ init(0x21010C03) 一次 + 心跳(0x21040001) 10Hz
 - TF：`map→odom`（AMCL）、`odom→base_link`（狗腿）、`base_link→TORSO→livox_frame`（URDF）
 - 控制器直接 `/follow_path` 输出 237 条 `/cmd_vel`（vx=0.26）
 - `patrol.py` 导航后狗实际前进 0.34m 并停住（odom 验证）
+- 网页点击地图发目标，`navigate_to_pose` 返回 SUCCEEDED，狗实际移动约 1m 到点
+
+---
+
+## 六点八、网页点击导航
+
+在右上角点云页面的**右下角小地图**上点一下，狗就自己导航到该点。
+
+**前提**：Nav2 已启动（[六点六](#六点六启动-nav2-导航与巡航)），且网页服务用 [tools/web_goal_server.py](file:///home/sugar/lite3_ws/tools/web_goal_server.py) 启动（替代 `python3 -m http.server`）。
+
+**启动网页服务**（先 source ROS 环境）：
+
+```bash
+cd ~/lite3_ws
+source /opt/ros/humble/setup.bash && source install/setup.bash
+python3 ~/lite3_ws/tools/web_goal_server.py
+```
+
+后台常驻（脱离终端，退出不失效）：
+
+```bash
+cd ~/lite3_ws
+source /opt/ros/humble/setup.bash && source install/setup.bash
+setsid -f bash -c 'python3 -u -B ~/lite3_ws/tools/web_goal_server.py > /tmp/web_goal_server.log 2>&1 < /dev/null'
+```
+
+浏览器打开 `http://10.15.75.77:8080/lite3_map_live.html`：
+
+- 右下角显示 2D 栅格地图，青色三角=狗当前位置和朝向；
+- 单击地图任意**白色（空闲）**区域 → 发 `NavigateToPose` 目标，狗自己走过去；
+- 小地图上方提示会显示 `已发送 x, y` / `accepted` / `succeeded` 等状态。
+
+**接口**（可单独调试）
+
+```bash
+curl -s http://127.0.0.1:8080/mapinfo.json      # 地图尺寸/分辨率/原点
+curl -s http://127.0.0.1:8080/pose              # 当前位姿 {x,y,yaw}
+curl -X POST -H 'Content-Type: application/json' \
+     -d '{"x":0.66,"y":1.46}' http://127.0.0.1:8080/goal   # 发目标
+```
+
+| 接口 | 说明 |
+|---|---|
+| `GET /mapinfo.json` | 读 `maps/lite3_grid.yaml` + PGM 头，给前端做像素→世界坐标换算 |
+| `GET /pose` | 查 TF `map→base_link`（不是 `/amcl_pose`，狗静止时 AMCL 不发该话题） |
+| `POST /goal` | 解析 `{x,y}`，以 `yaw=0` 发 `navigate_to_pose` |
+
+**坐标换算**：`x = origin_x + (col+0.5)*res`，`y = origin_y + (height-1-row+0.5)*res`（PGM 第 0 行是最大 y，要翻转）。
+
+> 注意：网页服务必须是 `web_goal_server.py`，用普通 `http.server` 时页面能看但点击无反应（没有 `/goal` 接口）。
 
 ---
 
