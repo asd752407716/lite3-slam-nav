@@ -50,6 +50,8 @@ MID-360S 激光雷达 → RTAB-Map 3D 建图 → 浏览器可视化 → Nav2 巡
 
 ## 二、环境准备（每个新终端都要执行）
 
+> 首次部署（apt 依赖、第三方仓库、Livox-SDK2 补丁、编译）见 [DEPENDENCIES.md](DEPENDENCIES.md)。
+
 ```bash
 cd ~/lite3_ws
 source /opt/ros/humble/setup.bash
