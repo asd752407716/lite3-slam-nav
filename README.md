@@ -19,6 +19,7 @@ MID-360S 激光雷达 → RTAB-Map 3D 建图 → 浏览器可视化 → Nav2 巡
 - [七、清空数据重新采集](#七清空数据重新采集)
 - [八、断点续建（采集一半下次继续）](#八断点续建采集一半下次继续)
 - [九、底盘桥（控制狗移动）](#九底盘桥控制狗移动)
+- [九点五、姿态控制（站立 / 趴下）](#九点五姿态控制站立--趴下)
 - [十、常用诊断命令](#十常用诊断命令)
 - [十一、故障排查](#十一故障排查)
   - [雷达卡在 GetFreeIndex，无数据](#雷达卡在-getfreeindex无数据)
@@ -30,6 +31,7 @@ MID-360S 激光雷达 → RTAB-Map 3D 建图 → 浏览器可视化 → Nav2 巡
   - [发了 cmd_vel 狗不动](#发了-cmd_vel-狗不动)
   - [狗重启后的恢复步骤](#狗重启后的恢复步骤)
   - [导航目标被莫名取消 / 出现两个 action server](#导航目标被莫名取消--出现两个-action-server)
+  - [箭头位置固定偏移 / 定位停在障碍里](#箭头位置固定偏移--定位停在障碍里)
   - [/odom 冻结在某个值不动](#odom-冻结在某个值不动)
   - [导航报 Failed to make progress](#导航报-failed-to-make-progress)
 - [十二、目录说明](#十二目录说明)
@@ -252,6 +254,59 @@ http://10.15.75.77:8080/room.pgm
 
 `pcd2pgm` 是"PCD → PGM"独立工具，也能做。但已有 rtabmap 数据库里带位姿和闭环信息，直接用 rtabmap 更省事；pcd2pgm 适合只有 PCD 文件、没有数据库的情况。
 
+### 离线重新生成 2D 栅格（修复旧图伪影）
+
+RTAB-Map 的 2D 投影有时会留下**大片幽灵障碍**（厚黑斑、重影）。这类错误区域会让 AMCL 的激光匹配"吸"进去，表现为**网页箭头固定偏到某个位置、甚至停在障碍格里**，但狗实际能走到点击位置附近。
+
+不用重新走一圈，可以直接从数据库离线重出一张干净地图：
+
+```bash
+mkdir -p ~/gridtest
+rtabmap-export --map --output_dir ~/gridtest --output grid_default ~/.ros/rtabmap_3d.db
+```
+
+产物：
+
+- `~/gridtest/grid_default.pgm` —— 2D 占据栅格（默认 0.1m 分辨率）
+- `~/gridtest/grid_default.yaml` —— 分辨率与原点
+
+可以先转成 PNG 看一眼，和旧图叠加对比，确认外圈墙体是否重合、中间黑斑是否消失（PIL 加载 PGM 后直接放大保存即可）。
+
+**替换与生效**
+
+```bash
+cd ~/lite3_ws/maps
+cp lite3_grid.pgm lite3_grid_old.pgm
+cp lite3_grid.yaml lite3_grid_old.yaml
+cp ~/gridtest/grid_default.pgm lite3_grid.pgm
+cp ~/gridtest/grid_default.yaml lite3_grid.yaml
+sed -i 's/image: grid_default.pgm/image: lite3_grid.pgm/' lite3_grid.yaml
+```
+
+然后按顺序：
+
+1. 重启导航 launch（map_server 只在启动时读地图）；
+2. 重新定位：
+   ```bash
+   python3 ~/lite3_ws/tools/global_localize.py
+   # global_localize 偶尔 DDS 发现慢，没生效就用：
+   python3 ~/lite3_ws/tools/set_initial_pose.py <x> <y> <yaw>
+   ```
+3. **重启 `web_goal_server.py`**：地图信息（尺寸/分辨率/原点）在服务启动时缓存，不重启网页还是旧图；
+4. 浏览器强制刷新（Ctrl+Shift+R）。
+
+> 新旧图在同一个 `map` 坐标系（外圈墙体对齐），所以已有航点坐标不用重选；分辨率变成 0.1m 只是点击精度略降。
+
+**回滚**
+
+```bash
+cd ~/lite3_ws/maps
+cp lite3_grid_old.pgm lite3_grid.pgm
+cp lite3_grid_old.yaml lite3_grid.yaml
+```
+
+再重启导航 launch 与网页服务。
+
 ---
 
 ## 六点六、启动 Nav2 导航与巡航
@@ -469,6 +524,8 @@ curl -X POST http://127.0.0.1:8080/stop               # 紧急停止
 **坐标换算**：`x = origin_x + (col+0.5)*res`，`y = origin_y + (height-1-row+0.5)*res`（PGM 第 0 行是最大 y，要翻转）。
 
 > 注意：网页服务必须是 `web_goal_server.py`，用普通 `http.server` 时页面能看但点击无反应（没有 `/goal` 接口）。
+>
+> 换过地图（`maps/lite3_grid.*`）后必须**重启 `web_goal_server.py`**，因为地图尺寸/分辨率/原点是在服务启动时读取并缓存的；只刷新浏览器不够。
 
 ---
 
@@ -572,6 +629,33 @@ python3 ~/lite3_ws/tools/heartbeat.py
 ```bash
 sudo ip addr add 192.168.1.102/24 dev enP8p1s0
 ```
+
+---
+
+## 九点五、姿态控制（站立 / 趴下）
+
+协议来自 Robonix 的 Lite3 运动原语（[hardware.py](file:///home/sugar/robonix-deployments/lite3/rbnx-boot/cache/primitive-deep_robotics-lite3_quadruped/lite3_quadruped/backends/hardware.py)）：
+
+| 指令 | 码值 | 说明 |
+|---|---|---|
+| 姿态切换 | `0x21010202` | 站立 ↔ 趴下，**同一个包，发一次切一次** |
+| init | `0x21010C03` | 切到 SDK 控制模式 |
+| 心跳 | `0x21040001` | 10Hz，停了狗会自动趴下 |
+
+```bash
+cd ~/lite3_ws
+source /opt/ros/humble/setup.bash && source install/setup.bash
+
+python3 tools/posture.py --status        # 只读状态（需要 /chassis/status）
+python3 tools/posture.py stand --hold    # 趴着 -> 站立，并保持心跳（Ctrl-C 结束）
+python3 tools/posture.py lie             # 站着 -> 趴下
+```
+
+**关键点**
+
+- `stand` 和 `lie` 发的是**同一个切换指令**。下发前必须确认狗当前姿态，否则会把站着的狗放倒。脚本会打印 `basic_state` 并留 3 秒倒计时，`--force` 可跳过。
+- 狗在 SDK 模式下**必须持续收到 10Hz 心跳**，心跳一停就会自动趴下（这就是"刚站起来又趴下"的原因）。单独测试姿态时加 `--hold`，或者常驻运行 `tools/heartbeat.py`。跑导航栈时 launch 里已经带心跳，不需要额外加。
+- 姿态控制走 UDP `192.168.1.120:43893`，不依赖导航栈；但读状态需要 `.102` 别名和 `transfer` 节点。
 
 ---
 
@@ -780,6 +864,21 @@ sudo ip addr add 192.168.1.102/24 dev enP8p1s0
 
 先用 `python3 ~/lite3_ws/tools/patrol.py --file /tmp/wp_test3.yaml` 发一个 0.5m 的近目标验证。
 
+### 箭头位置固定偏移 / 定位停在障碍里
+
+网页箭头读的是 AMCL 的 `map→base_link`，它偏了说明**定位被地图误导**。先确认是不是地图本身有问题：
+
+1. 用当前位姿查地图灰度：箭头落点如果是**黑色障碍**，定位基本可以判定是错的；
+2. 用激光和地图做匹配打分：如果当前位姿得分不高（<0.6），但全局搜索在别处能找到更高分，说明 AMCL 卡在了错误区域。
+
+常见根因是 RTAB-Map 投影出**大片幽灵障碍**，AMCL 的似然场被吸进去。处理办法是离线重出一张干净地图，见 [离线重新生成 2D 栅格](#离线重新生成-2d-栅格修复旧图伪影)。
+
+如果换图后仍偏移，再检查：
+
+- 狗是否被搬动/重启过（`/odom` 归零），需要重新 `set_initial_pose.py`；
+- 手机 App 是否连着（会抢占控制、重置状态）；
+- 初始位姿 yaw 是否填错（朝向错了，激光匹配也会持续偏移）。
+
 ---
 
 ## 十二、目录说明
@@ -847,13 +946,17 @@ sudo ip addr add 192.168.1.102/24 dev enP8p1s0
 | 控制器输出 `/cmd_vel` | ✅ 20Hz，vx=0.26 |
 | 狗实际行走（init + 心跳） | ✅ 实测前进 0.34m 到点停住 |
 | 航点巡航脚本 | ✅ `patrol.py` |
+| 网页点击导航 / 紧急停止 | ✅ `web_goal_server.py` |
+| 网页选点循环巡逻 | ✅ |
+| 姿态控制（站立 / 趴下） | ✅ `tools/posture.py` |
+| 2D 地图离线重生成 | ✅ `rtabmap-export` |
 
 **后续可做**
 
 1. 航点填成房间真实点位，跑通完整一圈（含 `--loop`）。
 2. 到点动作：接 Orbbec 相机拍照（可参考 Robonix `primitive-orbbec-camera` 的启动参数）。
 3. `.102` 别名做成开机自启，避免每次手动加。
-4. 地图仍偏大（18.9×27.9m，实际约 9×10m），建议重新单次采集一小圈后重出栅格。
+4. 地图仍有约 40% 未知区域（0.1m 分辨率，21×30m），建议单次小范围慢速采集后重出栅格。
 5. 可选：接 Robonix 的 frontier 探索（`skill-explore`），让狗自动走完整个屋子再出图。
 
 参考仓库：

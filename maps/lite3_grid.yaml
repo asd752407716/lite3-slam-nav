@@ -1,6 +1,7 @@
 image: lite3_grid.pgm
-resolution: 0.05
-origin: [-12.506, -7.176, 0.0]
+resolution: 0.1
+origin: [-13.6497, -8.26876, 0.0]
 negate: 0
-occupied_thresh: 0.65
+occupied_thresh: 0.5
 free_thresh: 0.196
+

@@ -40,10 +40,10 @@ amcl:
     scan_topic: scan
     # 启动即给位姿，保证 map->odom 在 Nav2 激活时已存在
     set_initial_pose: True
-    initial_pose.x: -0.21
-    initial_pose.y: 0.57
+    initial_pose.x: -0.85
+    initial_pose.y: 1.43
     initial_pose.z: 0.0
-    initial_pose.yaw: 1.71
+    initial_pose.yaw: 0.35
 
 bt_navigator:
   ros__parameters:

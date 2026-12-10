@@ -20,3 +20,7 @@ __pycache__/
 .vscode/
 .idea/
 *.swp
+
+# 地图备份（本地回滚用，历史版本在 git 里）
+maps/*_old.pgm
+maps/*_old.yaml
